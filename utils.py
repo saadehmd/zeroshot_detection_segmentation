@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from dataclasses import dataclass
 from time import time
 
@@ -94,33 +95,119 @@ def get_detection_labels_with_max_confidences(logits: torch.Tensor,
             classes_above_threshold[queries_with_valid_classes],
         )
     ]
-    centers, sizes = pred_boxes[queries_with_valid_classes].chunk(2, dim=-1)
-    boxes = torch.cat((centers - sizes / 2, centers + sizes / 2), dim=-1)
-    height, width = image_size
-    boxes = boxes * boxes.new_tensor([width, height, width, height])
+    boxes = _normalized_cxcywh_to_absolute_xyxy(pred_boxes[queries_with_valid_classes], image_size)
     return boxes, scores[queries_with_valid_classes, 0], joined_labels
 
 
-def class_aware_nms(detections: DetectionResult, iou_threshold: float = 0.5) -> torch.Tensor:
-    """Return surviving XYXY box indices in descending score order.
+_PROMPT_SEPARATORS = {".", "?"}
 
-    Suppress lower-scoring boxes only when they share the same label and their
+
+def get_detection_labels_from_top_words(logits: torch.Tensor,
+                                        pred_boxes: torch.Tensor,
+                                        offsets: torch.Tensor,
+                                        prompt: str,
+                                        image_size: tuple[int, int],
+                                        threshold: float,
+                                        top_k: int,
+                                        ) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
+    """Return one box and a label of its top-k prompt words per qualifying query.
+
+    Offsets must come from tokenizing `prompt`. Special and separator tokens
+    ('.', '?') are excluded. Adjacent sub-tokens form one word, and a word's
+    score is its highest sub-token probability. Words repeated in the prompt
+    (e.g. 'container' in 'metal container . container .') are merged into one
+    word scored by the highest probability across all copies. Words above the
+    threshold are joined in descending confidence order, so a qualifier only
+    appears when it outranks the other words. The box score is the top word
+    probability.
+    """
+    if top_k < 1:
+        raise ValueError("top_k must be positive")
+    word_columns: dict[str, list[int]] = {}
+    word_start = word_end = -1
+    columns: list[int] = []
+
+    def flush_word() -> None:
+        if columns:
+            word_columns.setdefault(prompt[word_start:word_end], []).extend(columns)
+            columns.clear()
+
+    for index, (left, right) in enumerate(offsets.detach().cpu().tolist()[:logits.shape[-1]]):
+        if right <= left or prompt[left:right] in _PROMPT_SEPARATORS:
+            flush_word()
+            continue
+        if not columns or left != word_end:
+            flush_word()
+            word_start = left
+        columns.append(index)
+        word_end = right
+    flush_word()
+    if not word_columns:
+        raise ValueError("No prompt words found; check the prompt and offsets")
+
+    words = list(word_columns)
+    word_scores = torch.stack([logits[:, word_columns[word]].sigmoid().amax(dim=-1) for word in words], dim=-1)
+    scores, word_ids = word_scores.topk(min(top_k, len(words)), dim=-1)
+    words_above_threshold = scores > threshold
+    queries_with_valid_words = words_above_threshold[:, 0]
+    joined_labels = [
+        " ".join(words[index] for index in ids[qualifies].tolist())
+        for ids, qualifies in zip(
+            word_ids[queries_with_valid_words],
+            words_above_threshold[queries_with_valid_words],
+        )
+    ]
+    boxes = _normalized_cxcywh_to_absolute_xyxy(pred_boxes[queries_with_valid_words], image_size)
+    return boxes, scores[queries_with_valid_words, 0], joined_labels
+
+
+def _normalized_cxcywh_to_absolute_xyxy(boxes: torch.Tensor, image_size: tuple[int, int]) -> torch.Tensor:
+    centers, sizes = boxes.chunk(2, dim=-1)
+    boxes = torch.cat((centers - sizes / 2, centers + sizes / 2), dim=-1)
+    height, width = image_size
+    return boxes * boxes.new_tensor([width, height, width, height])
+
+
+def canonicalize_label(label: str, canonical_classes: Sequence[str]) -> str:
+    """Return the label's last word found in canonical_classes, or the label unchanged.
+
+    The last match is the head noun, so 'container crane' maps to 'crane'.
+    """
+    canonical = set(canonical_classes)
+    return next((word for word in reversed(label.split()) if word in canonical), label)
+
+
+def class_aware_nms(detections: DetectionResult,
+                    iou_threshold: float = 0.5,
+                    canonical_classes: Sequence[str] = (),
+                    ) -> DetectionResult:
+    """Return surviving XYXY detections in descending score order.
+
+    Each label is first replaced by its canonical noun (see canonicalize_label),
+    so 'shipping container' and 'container' are grouped and returned as
+    'container'. Labels without a canonical noun are kept unchanged. Lower-scoring
+    boxes are suppressed only when they share the same resulting label and their
     IoU with a kept box exceeds the threshold.
     """
     if not 0 <= iou_threshold <= 1:
         raise ValueError("NMS IoU threshold must be between 0 and 1")
 
-    label_ids = {label: index for index, label in enumerate(dict.fromkeys(detections.labels))}
+    labels = [canonicalize_label(label, canonical_classes) for label in detections.labels]
+    label_ids = {label: index for index, label in enumerate(dict.fromkeys(labels))}
 
-    classes = torch.tensor([label_ids[label] for label in detections.labels],
+    classes = torch.tensor([label_ids[label] for label in labels],
                            dtype=torch.int64,
                            device=detections.boxes.device,
                            )
-    return batched_nms(detections.boxes.float(),
+    keep = batched_nms(detections.boxes.float(),
                        detections.scores.to(device=detections.boxes.device, dtype=torch.float32),
                        classes,
                        iou_threshold,
                        )
+    return DetectionResult(boxes=detections.boxes[keep],
+                           scores=detections.scores[keep.to(detections.scores.device)],
+                           labels=[labels[index] for index in keep.tolist()],
+                           )
 
 
 def get_supported_fp16(device: str) -> torch.dtype:

@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from pathlib import Path
 import re
 from typing import Generic, TypeVar
@@ -12,6 +13,12 @@ PreparedInput = TypeVar("PreparedInput")
 ModelOutput = TypeVar("ModelOutput")
 
 
+@dataclass
+class ClassLabelConfig:
+    fuzzy_match: bool = False
+    canonicalize: bool = False
+
+
 class OpenVocabDetector(ABC, Generic[PreparedInput, ModelOutput]):
     """Detector contract; subclasses initialize after setting their configuration.
 
@@ -21,14 +28,20 @@ class OpenVocabDetector(ABC, Generic[PreparedInput, ModelOutput]):
 
     _MAX_WORDS_PER_LABEL = 2
 
-    def __init__(self, prompt: str, det_threshold: float, nms_iou_threshold: float, use_fp16: bool,
-                 model_id: str) -> None:
+    def __init__(self,
+                 model_id: str,
+                 prompt: str,
+                 det_threshold: float,
+                 nms_iou_threshold: float,
+                 use_fp16: bool,
+                 label_config: ClassLabelConfig) -> None:
 
         if not 0 <= det_threshold <= 1 or not 0 <= nms_iou_threshold <= 1:
             raise ValueError("Detection and NMS thresholds must be between 0 and 1")
 
-        self._classes = self.extract_user_prompt(prompt)
-        self._prompt = self.create_model_prompt(self._classes)
+        self._label_config = label_config
+        self._queried_classes, self._canonical_classes = self.extract_user_prompt(prompt)
+        self._prompt = self.create_model_prompt(self._queried_classes)
         self._device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self._dtype = utils.get_supported_fp16(self._device.type) if use_fp16 else torch.float32
         self._det_threshold = det_threshold
@@ -41,7 +54,7 @@ class OpenVocabDetector(ABC, Generic[PreparedInput, ModelOutput]):
 
     @property
     def classes(self) -> list[str]:
-        return self._classes
+        return self._canonical_classes if self._label_config.canonicalize else self._queried_classes
 
     def init_model(self, model_id: str) -> None:
         """Load the processor and model."""
@@ -58,8 +71,7 @@ class OpenVocabDetector(ABC, Generic[PreparedInput, ModelOutput]):
             output = self.__model(**prepared.inputs)
             return self.postprocess(output, prepared)
 
-    @staticmethod
-    def extract_user_prompt(prompt: str) -> list[str]:
+    def extract_user_prompt(self, prompt: str) -> tuple[list[str], list[str]]:
         """Extract and normalize labels from the given prompt."""
         # if str is a path to a file, read its contents
         if Path(prompt).is_file():
@@ -70,33 +82,43 @@ class OpenVocabDetector(ABC, Generic[PreparedInput, ModelOutput]):
             labels = [label.strip() for label in prompt.split(",") if label.strip()]
         else:
             labels = [label.strip() for label in prompt.splitlines() if label.strip()]
-        return OpenVocabDetector.normalize_labels(labels)
+        return self.normalize_labels(labels)
 
-    @staticmethod
-    def normalize_labels(text_queries: list[str]) -> list[str]:
+    def normalize_labels(self, text_queries: list[str]) -> tuple[list[str], list[str]]:
         """Lowercase labels and collapse whitespace, hyphens, and underscores into singlespaces."""
         if not text_queries or any(not query.strip() for query in text_queries):
             raise ValueError("Text queries must contain non-empty class labels")
 
-        normalized_labels = []
+        normalized_labels = set()
+        canonical_labels = set()
         for query in text_queries:
             cleaned_query = re.sub(r"[-_\s]+", " ", query.lower()).strip()
-            normalized_labels.append(cleaned_query)
-            has_qualifier = len(cleaned_query.split()) == 2
-            if has_qualifier:
-                # Append the noun (last word) as a separate un-qualified label for multi-word fuzzy matching
-                normalized_labels.append(cleaned_query.split()[-1])
+            normalized_labels.add(cleaned_query)
 
-        if any(len(label.split()) > OpenVocabDetector._MAX_WORDS_PER_LABEL for label in normalized_labels):
-            raise ValueError(f"Each class label must contain at most {OpenVocabDetector._MAX_WORDS_PER_LABEL} words")
+            words = cleaned_query.split()
+            is_qualified_label = len(words) == 2
 
-        print("Queried Labels: ", normalized_labels)
+            if is_qualified_label:
+                noun = words[-1]
 
-        return normalized_labels
+                # Canonical labels are used for matching; fuzzy matching may also query
+                # a separate unqualified noun for qualified labels.
+                if self._label_config.canonicalize:
+                    canonical_labels.add(noun)
+                    normalized_labels.add(noun)
+                elif self._label_config.fuzzy_match:
+                    normalized_labels.add(noun)
 
-    def prune_detections_with_spurious_labels(self,
-                                              detections: utils.DetectionResult,
-                                              apply_fuzzy_matching: bool = True) -> utils.DetectionResult:
+        if any(len(label.split()) > self._MAX_WORDS_PER_LABEL for label in normalized_labels):
+            raise ValueError(f"Each class label must contain at most {self._MAX_WORDS_PER_LABEL} words")
+
+        print("Queried Labels: ", list(normalized_labels))
+        if self._label_config.canonicalize:
+            print("Canonical Labels: ", list(canonical_labels))
+
+        return list(normalized_labels), (list(canonical_labels))
+
+    def prune_detections_with_spurious_labels(self, detections: utils.DetectionResult) -> utils.DetectionResult:
         """ Since the queried classes can be a mix of single word and multi-word classes, sometimes the multi-word 
         labels inferred by the model might not be present in the queried class list as a combination but might individually
         be present. This ends up creating spurious combinations of words. For example and original query set of
@@ -107,34 +129,33 @@ class OpenVocabDetector(ABC, Generic[PreparedInput, ModelOutput]):
 
         Args:
             detections (utils.DetectionResult): The detection results to be pruned.
-            apply_fuzzy_matching (bool): Before throwing away a spurious label, this will try to match it against the 
-            queried class list using fuzzy matching i.e.; It will try to match the noun of the predicted label with all
-            the nouns in the queried class list.
         Returns:
             utils.DetectionResult: The pruned detection results.
         """
         detections.validate()
 
-        # Split all class names into individual words for fuzzy matching.
-        queried_nouns = set(label.split()[-1]
-                            for label in self._classes)  # Extract the last word (noun) from each class label
+        # If canonicalization is enabled, use the canonical class labels for both exact and fuzzy matching.
+        # Otherwise, use the full queried class labels for exact matching and their nouns for fuzzy matching.
+        queried_labels = self._canonical_classes if self._label_config.canonicalize else self._queried_classes
+
+        # Split all class labels into individual words for fuzzy matching.
+        queried_nouns = self._canonical_classes if self._label_config.canonicalize else set(label.split()[-1]
+                                                                                            for label in queried_labels)
         keep = []
+
+        def add_matched_detection(predicted_label: str, idx: int) -> None:
+            detections.labels[idx] = predicted_label
+            keep.append(idx)
+
         for idx, predicted_label in enumerate(detections.labels):
-            if predicted_label in self._classes:
-                matches = True
-            elif apply_fuzzy_matching and predicted_label.split():
-                # If a predicted label's noun matches any of the queried nouns, consider it a valid match
-                predicted_noun = predicted_label.split()[-1]
-                matches = predicted_noun in queried_nouns and predicted_noun in self._classes
 
-                # The predicted label is reduced to its unqualified noun label in order to have a label that is in the original queried class list
-                predicted_label = predicted_noun.lower()
-            else:
-                matches = predicted_label in self._classes  # looks for full-word exact match
-
-            if matches:
-                detections.labels[idx] = predicted_label
-                keep.append(idx)
+            # If a predicted label's noun matches any of the queried nouns, consider it a valid match
+            predicted_words = predicted_label.split()
+            matched_noun = next((word for word in predicted_words if word in queried_nouns), None)
+            if matched_noun is not None:
+                # Since the predicted label wasn't an exact match with any of the full-word labels in queried_labels, it
+                # is reduced to its unqualified noun label in order keep it consistent with the queried labels.
+                add_matched_detection(matched_noun.lower(), idx)
 
         indices = torch.tensor(keep, dtype=torch.int64, device=detections.boxes.device)
         detections.boxes = detections.boxes[indices]

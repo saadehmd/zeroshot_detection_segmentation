@@ -18,6 +18,7 @@ The displayed inference time includes detection and segmentation.
 
 import argparse
 from colorsys import hsv_to_rgb
+from dataclasses import dataclass
 from functools import partial
 import math
 from pathlib import Path
@@ -30,11 +31,13 @@ import torch
 from transformers import Sam2Processor, Sam2Model
 from detector_gui import DetectorGui
 from grounding_dino import GroundingDino
+from open_vocab_detector import ClassLabelConfig
 import utils
 
 
 class ZeroShotDetectorSegmenter:
-    _detection_threshold = 0.2
+
+    _detection_threshold = 0.3
     _cli_description = __doc__
 
     def __init__(self, classes_file: Path | str, fp16: bool = False) -> None:
@@ -56,11 +59,12 @@ class ZeroShotDetectorSegmenter:
 
     def initDetector(self, prompt: str, model_id: str = "IDEA-Research/grounding-dino-tiny") -> None:
         """Create the shared detector with this app's configuration."""
-        self._detector = GroundingDino(prompt=prompt,
+        self._detector = GroundingDino(model_id=model_id,
+                                       prompt=prompt,
                                        det_threshold=self._detection_threshold,
-                                       nms_iou_threshold=0.5,
+                                       nms_iou_threshold=0.4,
                                        use_fp16=self._fp16,
-                                       model_id=model_id)
+                                       label_config=ClassLabelConfig(canonicalize=True))
 
     def initSegmenter(self, model_id: str = "facebook/sam2-hiera-tiny") -> None:
         """Load a segmenter and processor, replacing the cache on success."""

@@ -41,23 +41,34 @@ class GroundingDino(OpenVocabDetector[GroundingDinoInput, GroundingDinoObjectDet
         offsets = inputs.pop("offset_mapping")[0]
         return GroundingDinoInput(inputs=dict(inputs),
                                   offsets=offsets,
-                                  labels=self._classes,
+                                  labels=self._queried_classes,
                                   image_size=(frame.shape[0], frame.shape[1]))
 
     def postprocess(self, output: GroundingDinoObjectDetectionOutput,
                     prepared: GroundingDinoInput) -> utils.DetectionResult:
-        """Join qualifying classes, canonicalize/prune labels, and apply class-aware NMS."""
-        boxes, scores, labels = utils.get_detection_labels_with_max_confidences(output.logits[0],
-                                                                                output.pred_boxes[0],
-                                                                                prepared.offsets,
-                                                                                prepared.labels,
-                                                                                prepared.image_size,
-                                                                                self._det_threshold,
-                                                                                top_k=2)
+        """Select the top class per box, then canonicalize labels and apply class-aware NMS."""
+
+        if self._label_config.fuzzy_match:
+            boxes, scores, labels = utils.get_detection_labels_from_top_words(output.logits[0],
+                                                                             output.pred_boxes[0],
+                                                                             prepared.offsets,
+                                                                             prepared.labels,
+                                                                             prepared.image_size,
+                                                                             self._det_threshold,
+                                                                             prompt=self._prompt,
+                                                                             top_k=2)
+
+        else:
+            boxes, scores, labels = utils.get_detection_labels_with_max_confidences(output.logits[0],
+                                                                                    output.pred_boxes[0],
+                                                                                    prepared.offsets,
+                                                                                    prepared.labels,
+                                                                                    prepared.image_size,
+                                                                                    self._det_threshold,
+                                                                                    top_k=1)
         detections = utils.DetectionResult(boxes, scores, labels)
-        detections = self.prune_detections_with_spurious_labels(detections)
-        keep = utils.class_aware_nms(detections, self._nms_iou_threshold)
-        return utils.DetectionResult(boxes=detections.boxes[keep],
-                                     scores=detections.scores[keep],
-                                     labels=[detections.labels[index] for index in keep.tolist()],
-                                     )
+
+        if self._label_config.fuzzy_match:
+            detections = self.prune_detections_with_spurious_labels(detections)
+
+        return utils.class_aware_nms(detections, self._nms_iou_threshold, self._canonical_classes)
