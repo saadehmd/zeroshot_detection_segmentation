@@ -13,11 +13,12 @@ DOWN_KEY = 2621440
 RIGHT_KEY = 2555904
 LEFT_KEY = 2424832
 ESC_KEY = 27
+SPACE_KEY = 32
 Q_KEY = ord('q')
 
 
 class DetectorGui:
-    """Display capture frames, stepping with CAP_IMAGES and seeking only on local sources."""
+    """Display frames with a playback progress bar and local-source seeking controls."""
 
     def __init__(self, source=0, capture_api=cv2.CAP_ANY, *, skip_step: int = 0):
         self.__capture = cv2.VideoCapture(source, capture_api)
@@ -81,6 +82,15 @@ class DetectorGui:
         cv2.putText(frame, text, origin, font, scale, (0, 0, 0), 3, cv2.LINE_AA)
         cv2.putText(frame, text, origin, font, scale, (255, 255, 255), 1, cv2.LINE_AA)
 
+    def __pause_gui(self):
+        while True:
+            key = self.__wait_for_key()
+            if key == SPACE_KEY:
+                break
+            elif key == ESC_KEY or key == Q_KEY:
+                self.__gui_running = False
+                break
+
     def __key_handler(self, key):
         if key in (UP_KEY, 65362, 16777235):
             self.__update_and_clamp_skip_step(1)
@@ -90,8 +100,36 @@ class DetectorGui:
             self.__skip_ahead()
         elif key in (LEFT_KEY, 65361, 16777234):
             self.__jump_back()
+        elif key == SPACE_KEY:
+            self.__pause_gui()
         elif key == ESC_KEY or key == Q_KEY:
             self.__gui_running = False
+
+    def __display_progress_bar(self, frame: NDArray[np.uint8]) -> None:
+        total_frames = int(self.__capture.get(cv2.CAP_PROP_FRAME_COUNT))
+        if total_frames <= 0:
+            return
+        current_frame = min(total_frames, max(0, self.__frame_idx))
+        progress = current_frame / total_frames
+        height, width = frame.shape[:2]
+        padding = min(10, width // 8, height // 8)
+        bar_y = height - 1 - padding
+        left, right = padding, width - 1 - padding
+        playhead_x = left + round((right - left) * progress)
+        thickness = max(1, min(4, height // 16))
+        panel_top = max(0, bar_y - 30)
+        frame[panel_top:] = (frame[panel_top:] * 0.4).astype(np.uint8)
+        cv2.line(frame, (left, bar_y), (right, bar_y), (120, 120, 120), thickness)
+        cv2.line(frame, (left, bar_y), (playhead_x, bar_y), (255, 180, 0), thickness)
+        cv2.circle(frame, (playhead_x, bar_y), thickness, (255, 255, 255), -1)
+        if height >= 48 and width >= 160:
+            cv2.putText(frame,
+                        f"{current_frame} / {total_frames}", (left, bar_y - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.5, (255, 255, 255),
+                        1,
+                        cv2.LINE_AA,
+                        )
 
     def run(self, frame_callback: Callable[[NDArray[np.uint8]], None]) -> None:
         """Run playback; the callback may annotate the frame in place."""
@@ -114,6 +152,7 @@ class DetectorGui:
 
                 display_frame = frame.copy()
                 self.__draw_skip_step(display_frame)
+                self.__display_progress_bar(display_frame)
                 cv2.imshow(window_name, display_frame)
                 key = self.__wait_for_key()
                 self.__key_handler(key)
