@@ -96,17 +96,15 @@ class OpenVocabDetector(ABC, Generic[PreparedInput, ModelOutput]):
             normalized_labels.add(cleaned_query)
 
             words = cleaned_query.split()
-            is_qualified_label = len(words) == 2
+            noun = words[-1]
 
-            if is_qualified_label:
-                noun = words[-1]
+            if self._label_config.canonicalize:
+                canonical_labels.add(noun)
 
-                # Canonical labels are used for matching; fuzzy matching may also query
-                # a separate unqualified noun for qualified labels.
-                if self._label_config.canonicalize:
-                    canonical_labels.add(noun)
-                    normalized_labels.add(noun)
-                elif self._label_config.fuzzy_match:
+            is_qualified_noun = len(words) == 2
+            if is_qualified_noun:
+                # For qualified nouns (two-word labels), add the noun separately for fuzzy matching or canonicalization.
+                if self._label_config.canonicalize or self._label_config.fuzzy_match:
                     normalized_labels.add(noun)
 
         if any(len(label.split()) > self._MAX_WORDS_PER_LABEL for label in normalized_labels):

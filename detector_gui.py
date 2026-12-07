@@ -27,7 +27,7 @@ class DetectorGui:
             raise RuntimeError(f"Failed to open video source {source}")
         self.__can_seek = isinstance(source, str) and (capture_api == cv2.CAP_IMAGES or isfile(source))
         self.__MAX_SKIP_STEP = 100
-        self.__skip_step = max(0, min(self.__MAX_SKIP_STEP, skip_step))
+        self.__skip_step = max(self.fps, min(self.__MAX_SKIP_STEP, skip_step))
         self.__frame_idx = 0  # Index of the next frame to read.
 
     @property
@@ -41,7 +41,7 @@ class DetectorGui:
 
     def __update_and_clamp_skip_step(self, step):
         self.__skip_step += step
-        self.__skip_step = max(1, min(self.__MAX_SKIP_STEP, self.__skip_step))
+        self.__skip_step = max(self.fps, min(self.__MAX_SKIP_STEP, self.__skip_step))
 
     def __skip_ahead(self):
         if self.__skip_step > 0:
