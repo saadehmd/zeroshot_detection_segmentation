@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "open-vocab-detector-segmenter"
+version = "0.1.0"
+description = "Zero-shot object detection, segmentation and tracking"
+requires-python = ">=3.10"
+dependencies = [
+    "accelerate",
+    "numpy",
+    "opencv-python",
+    "pillow",
+    "torch==2.7.1",
+    "torchvision==0.22.1",
+    "transformers>=4.56",
+    "typing-extensions>=4.4",
+]
+
+[tool.setuptools]
+py-modules = [
+    "detector_gui",
+    "grounding_dino",
+    "open_vocab_detector",
+    "utils",
+    "zeroshot_detector_segmenter",
+    "zeroshot_tracker",
+]

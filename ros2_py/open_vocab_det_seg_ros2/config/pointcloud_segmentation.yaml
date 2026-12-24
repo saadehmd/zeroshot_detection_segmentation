@@ -1,0 +1,20 @@
+pointcloud_segmentation_node:
+  ros__parameters:
+    lidar_frame: lidar
+    camera_frame: camera
+    # For CompressedImage, set use_compressed to true and use the full topic, e.g. /camera/image_raw/compressed.
+    image_topic: /camera/image_raw/compressed
+    use_compressed: true
+    camera_info_topic: /camera/camera_info
+    pointcloud_topic: /ouster/points
+    classes_file: /home/saad/opencv_course/VLM_bootcamp/open_vocab_detector_segmenter/class_labels.txt
+
+
+    camera_to_lidar_transform: [0.0913699975, -0.1870780193, 0.9780865699, 0.0852872582,
+                                -0.9951095203, 0.0198645550, 0.0967597132, 0.0097912789,
+                                -0.0375308699, -0.9821441921, -0.1843480937, -0.2594657224,
+                                0.0, 0.0, 0.0, 1.0]
+    camera_intrinsics: [707.718, 0.0, 656.367,
+                        0.0, 712.743, 324.875,
+                        0.0, 0.0, 1.0]
+    dist_coeffs: [-0.0883, -0.0002, -0.0018, -0.0002]

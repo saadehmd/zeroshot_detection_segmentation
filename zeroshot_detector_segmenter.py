@@ -39,11 +39,16 @@ class ZeroShotDetectorSegmenter:
 
     _detection_threshold = 0.3
     _cli_description = __doc__
+    #default_detector_model = "iSEE-Laboratory/llmdet_tiny"
 
-    def __init__(self, classes_file: Path | str, fp16: bool = False) -> None:
+    #default_detector_model = "openmmlab-community/mm_grounding_dino_tiny_o365v1_goldg_v3det"
+    #default_detector_model = "google/owlv2-base-patch16-finetuned"
+    default_detector_model = "google/owlv2-base-patch16-ensemble"
+
+    def __init__(self, classes_file: Path | str, fp16: bool = False, detector_model: str | None = None) -> None:
 
         self._fp16 = fp16
-        self.initDetector(classes_file)
+        self.initDetector(classes_file, detector_model or self.default_detector_model)
         self.initSegmenter()
         self.label_colors = self.initColorPalette(self._detector.classes)
 
@@ -57,14 +62,14 @@ class ZeroShotDetectorSegmenter:
             colors[label] = (round(blue * 255), round(green * 255), round(red * 255))
         return colors
 
-    def initDetector(self, prompt: str, model_id: str = "IDEA-Research/grounding-dino-tiny") -> None:
+    def initDetector(self, prompt: str, model_id: str = default_detector_model) -> None:
         """Create the shared detector with this app's configuration."""
         self._detector = GroundingDino(model_id=model_id,
                                        prompt=prompt,
                                        det_threshold=self._detection_threshold,
                                        nms_iou_threshold=0.4,
                                        use_fp16=self._fp16,
-                                       label_config=ClassLabelConfig(canonicalize=True))
+                                       label_config=ClassLabelConfig(canonicalize=False))
 
     def initSegmenter(self, model_id: str = "facebook/sam2-hiera-tiny") -> None:
         """Load a segmenter and processor, replacing the cache on success."""
@@ -149,6 +154,11 @@ class ZeroShotDetectorSegmenter:
         parser.add_argument("classes_file", type=Path, help="Required UTF-8 text file, one class label per line")
         parser.add_argument("--output-vid", type=Path, help="Optional output video path (.mp4 or .avi)")
         parser.add_argument("--fp16", action="store_true", help="Use FP16 precision for inference")
+        parser.add_argument("--detector-model",
+                            default=cls.default_detector_model,
+                            help="Hugging Face Grounding-DINO-style model ID, e.g. iSEE-Laboratory/llmdet_tiny or "
+                            "openmmlab-community/mm_grounding_dino_tiny_o365v1_goldg_v3det "
+                            "(default: %(default)s)")
         args = parser.parse_args()
         if not args.video.is_file():
             parser.error(f"Input video does not exist: {args.video}")
@@ -172,7 +182,7 @@ class ZeroShotDetectorSegmenter:
             if not self._writer.isOpened():
                 raise RuntimeError(f"Could not create output video: {output_path}")
 
-    def _infer_frame(self, frame: NDArray[np.uint8], ) -> tuple[utils.DetectionResult, NDArray[np.uint8], float]:
+    def infer_frame(self, frame: NDArray[np.uint8], ) -> tuple[utils.DetectionResult, NDArray[np.uint8], float]:
         results, det_ms = self._detector.detect(frame)
         masks, seg_ms = self._segment(frame, results)
         return results, masks, det_ms + seg_ms
@@ -182,7 +192,7 @@ class ZeroShotDetectorSegmenter:
         if output_path is not None:
             self._initialize_video_writer(output_path, frame)
 
-        results, masks, inference_ms = self._infer_frame(frame)
+        results, masks, inference_ms = self.infer_frame(frame)
         timing_text = f"Inference: {inference_ms:.1f} ms"
         frame[:] = self.draw(frame, results, masks, timing_text)
 
@@ -203,4 +213,4 @@ class ZeroShotDetectorSegmenter:
 
 if __name__ == "__main__":
     args = ZeroShotDetectorSegmenter.parse_args()
-    ZeroShotDetectorSegmenter(args.classes_file, fp16=args.fp16).main(args)
+    ZeroShotDetectorSegmenter(args.classes_file, fp16=args.fp16, detector_model=args.detector_model).main(args)
